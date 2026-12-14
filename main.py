@@ -74,7 +74,8 @@ def main() -> None:
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
             raise RuntimeError(
-                "Set environment variable GEMINI_API_KEY before running labeling."
+                "Set environment variable GEMINI_API_KEY before "
+                "running labeling."
             )
         ensure_parent(V4_PATH)
         label_with_gemini(
@@ -100,7 +101,9 @@ def main() -> None:
         from src.labeling import calculate_kappa_score
 
         audit_df = pd.read_csv(AUDIT_COMPLETED_PATH)
-        manual_columns = [f"{aspect}{args.manual_suffix}" for aspect in ASPECTS]
+        manual_columns = [
+            f"{aspect}{args.manual_suffix}" for aspect in ASPECTS
+        ]
         missing_columns = [
             column
             for column in [*ASPECTS, *manual_columns]
@@ -108,8 +111,8 @@ def main() -> None:
         ]
         if missing_columns:
             raise ValueError(
-                "Audit file is missing required prediction/manual label columns: "
-                + ", ".join(missing_columns)
+                "Audit file is missing required prediction/manual label "
+                "columns: " + ", ".join(missing_columns)
             )
         calculate_kappa_score(
             y_manual=audit_df[manual_columns].to_numpy().ravel().tolist(),
@@ -174,7 +177,7 @@ def main() -> None:
         prediction_path = f"results/data_v6_predictions_{model_tag}.csv"
         error_path = f"results/data_v6_misclassified_{model_tag}.csv"
         confusion_matrix_path = f"results/confusion_matrix_{model_tag}.png"
-        
+
         for output_path in [
             prediction_path,
             error_path,

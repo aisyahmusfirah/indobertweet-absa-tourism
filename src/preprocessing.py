@@ -27,15 +27,22 @@ def clean_reviews(df: pd.DataFrame, output_path: str) -> pd.DataFrame:
     missing_columns = required_columns - set(df.columns)
     if missing_columns:
         raise ValueError(
-            "Kolom wajib tidak ditemukan: " + ", ".join(sorted(missing_columns))
+            "Kolom wajib tidak ditemukan: "
+            + ", ".join(sorted(missing_columns))
         )
 
     author_column = next(
-        (column for column in ("username", "reviewer_name") if column in df.columns),
+        (
+            column
+            for column in ("username", "reviewer_name")
+            if column in df.columns
+        ),
         None,
     )
     if author_column is None:
-        raise ValueError("Kolom 'username' atau 'reviewer_name' wajib tersedia")
+        raise ValueError(
+            "Kolom 'username' atau 'reviewer_name' wajib tersedia"
+        )
 
     df_clean = df.dropna(subset=["comment"]).copy()
     df_clean["comment"] = df_clean["comment"].astype(str).str.strip()
@@ -44,11 +51,17 @@ def clean_reviews(df: pd.DataFrame, output_path: str) -> pd.DataFrame:
         subset=["place_name", author_column, "comment"]
     ).reset_index(drop=True)
 
-    df_clean["clean_comment"] = df_clean["comment"].apply(preprocess_indobertweet)
+    df_clean["clean_comment"] = df_clean["comment"].apply(
+        preprocess_indobertweet
+    )
     df_clean = df_clean[df_clean["clean_comment"] != ""].reset_index(drop=True)
 
-    # Keep the existing downstream ABSA column name while exposing clean_comment.
+    # Keep the existing downstream ABSA column name while exposing
+    # clean_comment.
     df_clean["comment_normalized"] = df_clean["clean_comment"]
     df_clean.to_csv(output_path, index=False)
-    print(f"[data_v3] Jumlah ulasan bersih tersimpan: {len(df_clean)} -> {output_path}")
+    print(
+        f"[data_v3] Jumlah ulasan bersih tersimpan: {len(df_clean)} "
+        f"-> {output_path}"
+    )
     return df_clean

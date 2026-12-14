@@ -1,12 +1,13 @@
 import hashlib
-import os
 import json
+import os
 import re
 import time
 from pathlib import Path
 
 import pandas as pd
 from google import genai
+from google.genai import types
 from sklearn.metrics import cohen_kappa_score
 
 
@@ -15,13 +16,23 @@ def label_with_gemini(
     api_key: str | None = None,
     output_path: str | None = None,
     model_name: str = "gemini-3.5-flash-lite",
-    checkpoint_step: int = 25,
+    checkpoint_step: int = 15,
+    batch_size: int = 15,
+    max_retries: int = 5,
+    request_delay: float = 4.0,
 ) -> pd.DataFrame:
     """
-    Label reviews for four aspects using the Google Gemini Interactions API.
+    Label reviews for four aspects in batches using the Google Gemini API
+    with checkpoint resume and exponential backoff retry.
     """
     if checkpoint_step <= 0:
         raise ValueError("checkpoint_step harus lebih besar dari 0")
+    if batch_size <= 0:
+        raise ValueError("batch_size harus lebih besar dari 0")
+    if max_retries <= 0:
+        raise ValueError("max_retries harus lebih besar dari 0")
+    if request_delay < 0:
+        raise ValueError("request_delay tidak boleh kurang dari 0")
     if not output_path:
         raise ValueError("output_path harus diisi")
 
@@ -39,29 +50,35 @@ def label_with_gemini(
         checkpoint_path.suffix + ".tmp"
     )
 
-    prompt_template = """
-    Bertindaklah sebagai pakar analisis sentimen pariwisata. Analisis ulasan pariwisata bahari berikut
-    berdasarkan 4 aspek: "Atraksi", "Amenitas", "Aksesibilitas", dan "Harga".
+    prompt_instruction = """
+    Bertindaklah sebagai pakar analisis sentimen pariwisata. Analisis setiap
+    ulasan pariwisata bahari dalam daftar JSON berdasarkan 4 aspek:
+    "Atraksi", "Amenitas", "Aksesibilitas", dan "Harga".
 
-    Kategori nilai sentimen yang diizinkan untuk setiap aspek:
-    - "Positif"
-    - "Netral"
-    - "Negatif"
-    - "Tidak Disebutkan"
+Kategori nilai sentimen yang diizinkan untuk setiap aspek:
+- "Positif"
+- "Netral"
+- "Negatif"
+- "Tidak Disebutkan"
 
-    Jika sentimen suatu aspek campuran, gunakan "Netral". Jangan gunakan kategori
-    selain empat nilai yang tercantum di atas.
+Aturan wajib:
+1. Jika sentimen suatu aspek campuran, gunakan "Netral".
+2. Jangan gunakan kategori selain empat nilai yang tercantum di atas.
+3. Kembalikan keluaran HANYA berupa array JSON valid yang berisi objek
+   untuk setiap item
+   dengan nilai "id" yang persis sama seperti pada input:
+[
+  {
+    "id": 0,
+    "Atraksi": "<nilai>",
+    "Amenitas": "<nilai>",
+    "Aksesibilitas": "<nilai>",
+    "Harga": "<nilai>"
+  }
+]
 
-    Wajib berikan keluaran HANYA berupa objek JSON valid dengan struktur persis seperti ini:
-    {
-      "Atraksi": "<nilai>",
-      "Amenitas": "<nilai>",
-      "Aksesibilitas": "<nilai>",
-      "Harga": "<nilai>"
-    }
-
-    Teks ulasan: "{text}"
-    """
+Daftar ulasan (JSON):
+"""
 
     allowed_labels = {"Positif", "Netral", "Negatif", "Tidak Disebutkan"}
     expected_aspects = ["Atraksi", "Amenitas", "Aksesibilitas", "Harga"]
@@ -86,14 +103,18 @@ def label_with_gemini(
             or not checkpoint_df["_input_sha256"].eq(input_hash).all()
         ):
             raise ValueError(
-                f"Checkpoint tidak cocok dengan input saat ini: {checkpoint_path}"
+                "Checkpoint tidak cocok dengan input saat ini: "
+                f"{checkpoint_path}"
             )
-        labels_df.loc[:, expected_aspects] = checkpoint_df[expected_aspects].to_numpy()
+        labels_df.loc[:, expected_aspects] = checkpoint_df[
+            expected_aspects
+        ].to_numpy()
         for aspect in expected_aspects:
             labels_df[aspect] = labels_df[aspect].map(
                 lambda value: (
                     "Netral"
-                    if isinstance(value, str) and value.strip().casefold() == "campuran"
+                    if isinstance(value, str)
+                    and value.strip().casefold() == "campuran"
                     else value
                 )
             )
@@ -102,85 +123,172 @@ def label_with_gemini(
     completed = labels_df[expected_aspects].isin(allowed_labels).all(axis=1)
     completed_count = int(completed.sum())
     newly_labeled = 0
-    print(f"[LABELING] Memulai pelabelan otomatis {len(df)} baris via Gemini API...")
+    remaining_indices = df.index[~completed].tolist()
+
+    print(
+        f"[LABELING] Memulai pelabelan otomatis {len(df)} baris "
+        "via Gemini API..."
+    )
     if completed_count:
-        print(f"[LABELING] {completed_count} baris sudah tersedia dari checkpoint.")
-
-    for idx, row in df.iterrows():
-        if completed.loc[idx]:
-            continue
-
-        prompt = prompt_template.replace(
-            "{text}", str(row["comment_normalized"])
+        print(
+            f"[LABELING] {completed_count} baris sudah tersedia "
+            "dari checkpoint."
         )
-        interaction = client.interactions.create(
-            model=model_name,
-            input=prompt,
-        )
-        response_text = interaction.output_text
-        if not isinstance(response_text, str) or not response_text.strip():
-            save_checkpoint()
-            raise ValueError(
-                f"Gemini mengembalikan respons kosong pada baris {idx + 1}"
-            )
+    print(
+        f"[LABELING] Sisa {len(remaining_indices)} baris akan diproses "
+        "dalam batch "
+        f"(ukuran batch = {batch_size})."
+    )
 
-        json_match = re.search(r"\{.*\}", response_text, re.DOTALL)
-        if not json_match:
-            save_checkpoint()
-            raise ValueError(
-                f"Respons Gemini tidak berisi objek JSON pada baris {idx + 1}"
-            )
-        try:
-            label_dict = json.loads(json_match.group())
-        except json.JSONDecodeError as exc:
-            save_checkpoint()
-            raise ValueError(
-                f"Respons Gemini berisi JSON tidak valid pada baris {idx + 1}"
-            ) from exc
-
-        if not isinstance(label_dict, dict) or set(label_dict) != set(expected_aspects):
-            save_checkpoint()
-            raise ValueError(
-                f"Struktur label Gemini tidak sesuai pada baris {idx + 1}"
-            )
-
-        mixed_aspects = []
-        for aspect in expected_aspects:
-            value = label_dict[aspect]
-            if isinstance(value, str) and value.strip().casefold() == "campuran":
-                label_dict[aspect] = "Netral"
-                mixed_aspects.append(aspect)
-        if mixed_aspects:
-            print(
-                f"[LABELING] Campuran dipetakan ke Netral pada baris {idx + 1}: "
-                f"{', '.join(mixed_aspects)}"
-            )
-
-        invalid_labels = {
-            aspect: label
-            for aspect, label in label_dict.items()
-            if not isinstance(label, str) or label not in allowed_labels
-        }
-        if invalid_labels:
-            save_checkpoint()
-            raise ValueError(
-                f"Label Gemini tidak valid pada baris {idx + 1}: {invalid_labels}"
-            )
-
-        labels_df.loc[idx, expected_aspects] = [
-            label_dict[aspect] for aspect in expected_aspects
+    for start in range(0, len(remaining_indices), batch_size):
+        batch_indices = remaining_indices[slice(start, start + batch_size)]
+        batch_payload = [
+            {
+                "id": batch_pos,
+                "text": (
+                    ""
+                    if pd.isna(df.loc[row_idx, "comment_normalized"])
+                    else str(df.loc[row_idx, "comment_normalized"])
+                ),
+            }
+            for batch_pos, row_idx in enumerate(batch_indices)
         ]
-        completed.loc[idx] = True
-        completed_count += 1
-        newly_labeled += 1
+        prompt = prompt_instruction + json.dumps(
+            batch_payload, ensure_ascii=False
+        )
+
+        parsed_batch: dict[int, dict[str, str]] | None = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0,
+                    ),
+                )
+                response_text = response.text
+                if (
+                    not isinstance(response_text, str)
+                    or not response_text.strip()
+                ):
+                    raise ValueError("Gemini mengembalikan respons kosong")
+
+                try:
+                    raw_items = json.loads(response_text)
+                except json.JSONDecodeError:
+                    json_match = re.search(r"\[.*\]", response_text, re.DOTALL)
+                    if not json_match:
+                        raise ValueError(
+                            "Respons Gemini tidak berisi array JSON"
+                        )
+                    raw_items = json.loads(json_match.group())
+
+                if not isinstance(raw_items, list) or len(raw_items) != len(
+                    batch_indices
+                ):
+                    item_count = (
+                        len(raw_items)
+                        if isinstance(raw_items, list)
+                        else "bukan list"
+                    )
+                    raise ValueError(
+                        f"Jumlah item JSON ({item_count}) tidak sesuai "
+                        f"ukuran batch ({len(batch_indices)})"
+                    )
+
+                validated_items: dict[int, dict[str, str]] = {}
+                for item in raw_items:
+                    if not isinstance(item, dict) or "id" not in item:
+                        raise ValueError(
+                            "Objek dalam respons batch tidak memiliki "
+                            "kunci 'id'"
+                        )
+                    item_id = int(item["id"])
+                    if item_id in validated_items or not (
+                        0 <= item_id < len(batch_indices)
+                    ):
+                        raise ValueError(
+                            f"ID batch tidak valid atau duplikat: {item_id}"
+                        )
+
+                    row_labels: dict[str, str] = {}
+                    for aspect in expected_aspects:
+                        if aspect not in item:
+                            raise ValueError(
+                                f"Aspek '{aspect}' hilang pada id={item_id}"
+                            )
+                        val = item[aspect]
+                        if (
+                            isinstance(val, str)
+                            and val.strip().casefold() == "campuran"
+                        ):
+                            val = "Netral"
+                        if (
+                            not isinstance(val, str)
+                            or val not in allowed_labels
+                        ):
+                            raise ValueError(
+                                f"Label tidak valid pada id={item_id}, "
+                                f"aspek={aspect}: {val}"
+                            )
+                        row_labels[aspect] = val
+                    validated_items[item_id] = row_labels
+
+                parsed_batch = validated_items
+                break
+
+            except Exception as exc:
+                err_msg = str(exc)
+                if attempt == max_retries:
+                    save_checkpoint()
+                    first_row = batch_indices[0] + 1
+                    last_row = batch_indices[-1] + 1
+                    raise RuntimeError(
+                        f"Gagal melabeli batch baris {first_row}-{last_row} "
+                        f"setelah {max_retries} percobaan: {err_msg}"
+                    ) from exc
+
+                is_rate_limit = any(
+                    token in err_msg.upper()
+                    for token in ("429", "RESOURCE_EXHAUSTED", "RATE", "QUOTA")
+                )
+                wait_seconds = (
+                    min(15 * (2 ** (attempt - 1)), 120)
+                    if is_rate_limit
+                    else min(3 * (2 ** (attempt - 1)), 30)
+                )
+                print(
+                    f"[LABELING] Percobaan {attempt}/{max_retries} gagal "
+                    f"(baris {batch_indices[0] + 1}-"
+                    f"{batch_indices[-1] + 1}): {err_msg}. "
+                    f"Menunggu {wait_seconds} detik sebelum retry..."
+                )
+                time.sleep(wait_seconds)
+
+        assert parsed_batch is not None
+        for batch_pos, row_idx in enumerate(batch_indices):
+            row_labels = parsed_batch[batch_pos]
+            labels_df.loc[row_idx, expected_aspects] = [
+                row_labels[aspect] for aspect in expected_aspects
+            ]
+            completed.loc[row_idx] = True
+
+        batch_len = len(batch_indices)
+        completed_count += batch_len
+        newly_labeled += batch_len
 
         if newly_labeled >= checkpoint_step:
             save_checkpoint()
             print(
-                f"[LABELING] Progress: {completed_count}/{len(df)} baris terselesaikan."
+                f"[LABELING] Progress: {completed_count}/{len(df)} "
+                "baris terselesaikan."
             )
             newly_labeled = 0
-            time.sleep(0.5)
+
+        if start + batch_size < len(remaining_indices):
+            time.sleep(request_delay)
 
     save_checkpoint()
     df_v4 = pd.concat([df, labels_df], axis=1)
@@ -197,12 +305,17 @@ def create_audit_sample(
     seed: int = 42,
 ) -> pd.DataFrame:
     """
-    Mengambil sampel acak 10-15% dari data hasil pelabelan otomatis untuk audit.
+    Mengambil sampel acak 10-15% dari data hasil pelabelan otomatis.
     """
+    if not 0 <= ratio <= 1:
+        raise ValueError("ratio harus berada di antara 0 dan 1")
     df = pd.read_csv(input_v4_path)
     sample_df = df.sample(frac=ratio, random_state=seed).reset_index(drop=True)
     sample_df.to_csv(sample_output_path, index=False)
-    print(f"[LABELING] Sampel audit ({ratio * 100}%) diekspor ke: {sample_output_path}")
+    print(
+        f"[LABELING] Sampel audit ({ratio * 100}%) diekspor ke: "
+        f"{sample_output_path}"
+    )
     return sample_df
 
 
@@ -210,12 +323,23 @@ def calculate_kappa_score(y_manual: list, y_llm: list) -> float:
     """
     Menghitung skor Cohen's Kappa antara anotasi manual dan label Gemini.
     """
+    if len(y_manual) != len(y_llm):
+        raise ValueError("Jumlah anotasi manual dan label Gemini harus sama")
+    if not y_manual:
+        raise ValueError("Daftar anotasi tidak boleh kosong")
+
     kappa = cohen_kappa_score(y_manual, y_llm)
     print(f"[LABELING] Cohen's Kappa Score: {kappa:.4f}")
     if kappa >= 0.81:
         print("Kategori Inter-Rater Agreement: Almost Perfect Agreement")
     elif kappa >= 0.61:
-        print("Kategori Inter-Rater Agreement: Substantial Agreement (Memadai)")
+        print(
+            "Kategori Inter-Rater Agreement: "
+            "Substantial Agreement (Memadai)"
+        )
     else:
-        print("WARNING: Cohen's Kappa < 0.61. Disarankan merevisi prompt Gemini API!")
+        print(
+            "WARNING: Cohen's Kappa < 0.61. "
+            "Disarankan merevisi prompt Gemini API!"
+        )
     return kappa
