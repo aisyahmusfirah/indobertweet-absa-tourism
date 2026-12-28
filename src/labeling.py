@@ -51,22 +51,37 @@ def label_with_gemini(
     )
 
     prompt_instruction = """
-    Bertindaklah sebagai pakar analisis sentimen pariwisata. Analisis setiap
-    ulasan pariwisata bahari dalam daftar JSON berdasarkan 4 aspek:
-    "Atraksi", "Amenitas", "Aksesibilitas", dan "Harga".
+    Bertindaklah sebagai anotator sentimen untuk ulasan pariwisata bahari.
+    Nilai setiap ulasan hanya berdasarkan teks ulasan yang diberikan; jangan
+    memakai pengetahuan luar atau menyimpulkan aspek yang tidak disebutkan.
 
-Kategori nilai sentimen yang diizinkan untuk setiap aspek:
-- "Positif"
-- "Netral"
-- "Negatif"
-- "Tidak Disebutkan"
+Aspek yang dinilai:
+- "Atraksi": daya tarik, pemandangan, keunikan, atau aktivitas wisata.
+- "Amenitas": fasilitas dan layanan pendukung di lokasi wisata.
+- "Aksesibilitas": perjalanan menuju lokasi, transportasi, jalan, jarak,
+  petunjuk arah, atau kemudahan mencapai lokasi.
+- "Harga": biaya, tarif, harga barang/jasa, atau penilaian terhadap
+  keterjangkauan dan nilai harga.
+
+Untuk setiap aspek, pilih tepat satu kategori:
+- "Positif": aspek disebut dan dinilai secara jelas menguntungkan.
+- "Negatif": aspek disebut dan dinilai secara jelas tidak menguntungkan.
+- "Netral": aspek disebut, tetapi hanya dijelaskan secara faktual tanpa
+  penilaian positif atau negatif; penilaiannya tidak jelas; atau terdapat
+  penilaian positif dan negatif terhadap aspek yang sama.
+- "Tidak Disebutkan": tidak ada informasi tentang aspek tersebut dalam ulasan.
 
 Aturan wajib:
-1. Jika sentimen suatu aspek campuran, gunakan "Netral".
-2. Jangan gunakan kategori selain empat nilai yang tercantum di atas.
-3. Kembalikan keluaran HANYA berupa array JSON valid yang berisi objek
-   untuk setiap item
-   dengan nilai "id" yang persis sama seperti pada input:
+1. Nilai keempat aspek secara terpisah. Sentimen terhadap satu aspek tidak
+   boleh memengaruhi label aspek lain.
+2. Jangan gunakan "Netral" hanya karena suatu aspek tidak disebutkan; gunakan
+   "Tidak Disebutkan".
+3. Jika ulasan hanya berisi pujian atau kritik umum tanpa menjelaskan aspek
+   yang dimaksud, jangan menetapkan sentimen itu ke aspek tertentu.
+4. Gunakan hanya empat kategori di atas.
+5. Kembalikan HANYA array JSON valid dengan tepat satu objek untuk setiap item
+   input. Pertahankan nilai "id" persis seperti pada input dan sertakan semua
+   kunci aspek:
 [
   {
     "id": 0,
@@ -76,6 +91,15 @@ Aturan wajib:
     "Harga": "<nilai>"
   }
 ]
+
+Contoh:
+Ulasan: "Pemandangannya indah, tetapi jalan menuju lokasi rusak."
+Label: Atraksi="Positif", Amenitas="Tidak Disebutkan",
+Aksesibilitas="Negatif", Harga="Tidak Disebutkan".
+
+Ulasan: "Toilet tersedia dan tiket masuk Rp10.000."
+Label: Atraksi="Tidak Disebutkan", Amenitas="Netral",
+Aksesibilitas="Tidak Disebutkan", Harga="Netral".
 
 Daftar ulasan (JSON):
 """

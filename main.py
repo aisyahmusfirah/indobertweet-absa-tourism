@@ -1,6 +1,10 @@
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path 
+from dotenv import load_dotenv  # <-- tambah ini
+
+load_dotenv()
+
 
 ASPECTS = ["Atraksi", "Amenitas", "Aksesibilitas", "Harga"]
 RAW_DATA_PATH = "data/data-raw.csv"
