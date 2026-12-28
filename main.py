@@ -96,7 +96,7 @@ def main() -> None:
             input_v4_path=V4_PATH,
             sample_output_path=AUDIT_PATH,
             ratio=0.15,
-            seed=42,
+            seed=123,
         )
 
     if args.step == "check_kappa":
