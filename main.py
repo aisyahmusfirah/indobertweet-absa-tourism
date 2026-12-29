@@ -199,13 +199,39 @@ def main() -> None:
                 output_dir=str(best_model_dir / "evaluation"),
                 report_to="none",
             ),
-            tokenizer=tokenizer,
+            # Transformers v5: argumen tokenizer= diganti processing_class=
+            processing_class=tokenizer,
         )
-        _, predictions_df = run_testing(
+        metrics, predictions_df = run_testing(
             trainer=trainer,
             test_csv_path=test_pairs_path,
             output_pred_path=prediction_path,
         )
+
+        # Tambahkan satu baris metrik data uji ke results/metrics.csv
+        import pandas as pd
+
+        metrics_path = Path("results/metrics.csv")
+        metrics_row = pd.DataFrame(
+            [
+                {
+                    "model": args.model,
+                    "epochs": args.epochs,
+                    "accuracy": metrics["accuracy"],
+                    "f1_macro": metrics["f1_macro"],
+                    "precision_macro": metrics["precision"],
+                    "recall_macro": metrics["recall"],
+                    "test_loss": metrics["test_loss"],
+                }
+            ]
+        )
+        metrics_row.to_csv(
+            metrics_path,
+            mode="a",
+            header=not metrics_path.exists(),
+            index=False,
+        )
+        print(f"[EVALUATION] Metrik disimpan ke: {metrics_path}")
         plot_confusion_matrix(
             y_true=predictions_df["y_true"].to_numpy(),
             y_pred=predictions_df["y_pred"].to_numpy(),

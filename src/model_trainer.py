@@ -4,13 +4,15 @@ import torch
 from typing import Dict, Tuple
 from datasets import Dataset
 from transformers import (
+    AutoConfig,
     AutoTokenizer,
-    AutoModelForSequenceClassification,
+    BertForSequenceClassification,
     TrainingArguments,
     Trainer,
     DataCollatorWithPadding,
     EarlyStoppingCallback,
 )
+from huggingface_hub import hf_hub_download
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 
 
@@ -19,6 +21,41 @@ def prepare_tokenizer(model_name: str):
     Mengambil Pre-trained Tokenizer bawaan model dari Hugging Face Hub.
     """
     return AutoTokenizer.from_pretrained(model_name)
+
+
+def load_pretrained_classifier(model_checkpoint: str):
+    """
+    Memuat checkpoint resmi IndoBERTweet/IndoBERT sebagai classifier 3 kelas.
+
+    Kedua checkpoint masih berupa pytorch_model.bin format lama (bukan
+    safetensors/zipfile). PyTorch baru menolak format itu saat
+    weights_only=True, dan sebagian versi Transformers tidak meneruskan
+    weights_only=False ke pemanggilan load_state_dict kedua di dalam
+    from_pretrained, sehingga error tetap muncul. Karena itu weights
+    dimuat manual sekali di sini (hanya dari repo resmi/terpercaya),
+    lalu diserahkan sebagai state_dict agar from_pretrained tidak perlu
+    membaca file checkpoint lagi. Transformers versi baru melarang
+    state_dict digabung dengan nama model, jadi config dimuat terpisah
+    dan nama model diisi None. Kelas konkret BertForSequenceClassification
+    dipakai (bukan AutoModel...) karena kelas Auto tidak menerima None;
+    kedua model penelitian ini memang berarsitektur BERT.
+    """
+    checkpoint_file = hf_hub_download(
+        repo_id=model_checkpoint, filename="pytorch_model.bin"
+    )
+    state_dict = torch.load(
+        checkpoint_file, map_location="cpu", weights_only=False
+    )
+    config = AutoConfig.from_pretrained(model_checkpoint)
+    config.num_labels = 3
+    config.id2label = {0: "Negatif", 1: "Netral", 2: "Positif"}
+    config.label2id = {"Negatif": 0, "Netral": 1, "Positif": 2}
+    return BertForSequenceClassification.from_pretrained(
+        None,
+        config=config,
+        state_dict=state_dict,
+        weights_only=False,
+    )
 
 
 def compute_metrics(eval_pred) -> Dict[str, float]:
@@ -75,10 +112,9 @@ def train_model(
         _tokenize_sentence_pair, batched=True
     )
 
-    # Load model klasifikasi 3 kelas
-    model = AutoModelForSequenceClassification.from_pretrained(
-        model_checkpoint, num_labels=3
-    )
+    # Load model klasifikasi 3 kelas (lihat load_pretrained_classifier
+    # untuk alasan weights dimuat manual dari checkpoint format lama).
+    model = load_pretrained_classifier(model_checkpoint)
 
     training_args = TrainingArguments(
         output_dir=output_dir,
@@ -93,7 +129,8 @@ def train_model(
         load_best_model_at_end=True,
         metric_for_best_model="f1_macro",  # Acuan pemilihan checkpoint terbaik
         greater_is_better=True,
-        logging_dir=f"{output_dir}/logs",
+        # logging_dir sudah dihapus di Transformers v5 (hanya untuk
+        # TensorBoard, dan report_to="none" di bawah mematikannya).
         report_to="none",
     )
 
@@ -102,14 +139,25 @@ def train_model(
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=val_dataset,
-        tokenizer=tokenizer,
-        data_collator=DataCollatorWithPadding(tokenizer=tokenizer),
+        # Transformers v5: argumen tokenizer= diganti processing_class=
+        processing_class=tokenizer,
+        data_collator=DataCollatorWithPadding(tokenizer),
         compute_metrics=compute_metrics,
         callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
     )
 
     print(f"[MODEL TRAINER] Memulai Fine-Tuning model: {model_checkpoint}")
     trainer.train()
+
+    # Simpan riwayat loss dan metrik validasi setiap epoch ke CSV
+    history_path = f"{output_dir}/training_history.csv"
+    pd.DataFrame(trainer.state.log_history).to_csv(
+        history_path, index=False
+    )
+    print(
+        "[MODEL TRAINER] Riwayat pelatihan disimpan di: "
+        f"{history_path}"
+    )
 
     # Simpan model dan tokenizer terbaik
     best_model_path = f"{output_dir}/best_model"
